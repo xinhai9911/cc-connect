@@ -142,6 +142,10 @@ type Platform struct {
 	callbackPath string
 	encryptKey   string
 	eventHandler *dispatcher.EventDispatcher
+	// cardActionMessageIDs tracks the most recent card-action messageID per
+	// session key, enabling async card refreshes via the Patch API.
+	cardActionMsgMu  sync.Mutex
+	cardActionMsgIDs map[string]string // sessionKey → messageID
 }
 
 type interactivePlatform struct {
@@ -473,6 +477,17 @@ func (p *Platform) onCardAction(event *callback.CardActionTriggerEvent) (*callba
 		if p.cardNavHandler != nil {
 			card := p.cardNavHandler(actionVal, sessionKey)
 			if card != nil {
+				// Track the messageID so that async operations (e.g.
+				// delete-mode) can later refresh this card in-place
+				// via RefreshCard / Patch API.
+				if messageID != "" {
+					p.cardActionMsgMu.Lock()
+					if p.cardActionMsgIDs == nil {
+						p.cardActionMsgIDs = make(map[string]string)
+					}
+					p.cardActionMsgIDs[sessionKey] = messageID
+					p.cardActionMsgMu.Unlock()
+				}
 				return &callback.CardActionTriggerResponse{
 					Card: &callback.Card{
 						Type: "raw",
@@ -1133,7 +1148,9 @@ func extractInteractiveCardText(content string) string {
 	if len(parts) == 0 {
 		if raw, ok := card["header"]; ok {
 			var header struct {
-				Title struct{ Content string `json:"content"` } `json:"title"`
+				Title struct {
+					Content string `json:"content"`
+				} `json:"title"`
 			}
 			if json.Unmarshal(raw, &header) == nil && header.Title.Content != "" {
 				parts = append(parts, header.Title.Content)
