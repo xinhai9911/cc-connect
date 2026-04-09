@@ -271,6 +271,7 @@ func (p *stubInlineButtonPlatform) SendWithButtons(_ context.Context, _ any, con
 
 type stubCardPlatform struct {
 	stubPlatformEngine
+	mu             sync.Mutex
 	repliedCards   []*Card
 	sentCards      []*Card
 	refreshedCards []*Card
@@ -278,6 +279,8 @@ type stubCardPlatform struct {
 }
 
 func (p *stubCardPlatform) ReplyCard(_ context.Context, _ any, card *Card) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if p.cardErr != nil {
 		return p.cardErr
 	}
@@ -286,6 +289,8 @@ func (p *stubCardPlatform) ReplyCard(_ context.Context, _ any, card *Card) error
 }
 
 func (p *stubCardPlatform) SendCard(_ context.Context, _ any, card *Card) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if p.cardErr != nil {
 		return p.cardErr
 	}
@@ -298,11 +303,21 @@ func (p *stubCardPlatform) ReconstructReplyCtx(sessionKey string) (any, error) {
 }
 
 func (p *stubCardPlatform) RefreshCard(_ context.Context, _ string, card *Card) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if p.cardErr != nil {
 		return p.cardErr
 	}
 	p.refreshedCards = append(p.refreshedCards, card)
 	return nil
+}
+
+func (p *stubCardPlatform) getRefreshedCards() []*Card {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	dst := make([]*Card, len(p.refreshedCards))
+	copy(dst, p.refreshedCards)
+	return dst
 }
 
 type stubCompactProgressPlatform struct {
@@ -2648,10 +2663,11 @@ func TestDeleteMode_ConfirmAndSubmitDeletesSelectedSessions(t *testing.T) {
 	if got, want := strings.Join(agent.deleted, ","), "session-1,session-3"; got != want {
 		t.Fatalf("deleted = %q, want %q", got, want)
 	}
-	if len(p.refreshedCards) == 0 {
+	refreshed := p.getRefreshedCards()
+	if len(refreshed) == 0 {
 		t.Fatal("expected refreshed result card via RefreshCard")
 	}
-	pushedCard := p.refreshedCards[len(p.refreshedCards)-1]
+	pushedCard := refreshed[len(refreshed)-1]
 	if !strings.Contains(pushedCard.RenderText(), "Session deleted: One") {
 		t.Fatalf("result text = %q, want delete result", pushedCard.RenderText())
 	}
@@ -2682,10 +2698,11 @@ func TestDeleteMode_SubmitReportsMissingSelectedSessions(t *testing.T) {
 	}
 	// Wait for async deletion to complete.
 	waitDeleteModePhase(t, e, msg.SessionKey, "result")
-	if len(p.refreshedCards) == 0 {
+	refreshed := p.getRefreshedCards()
+	if len(refreshed) == 0 {
 		t.Fatal("expected refreshed result card via RefreshCard")
 	}
-	pushedCard := p.refreshedCards[len(p.refreshedCards)-1]
+	pushedCard := refreshed[len(refreshed)-1]
 	resultText := pushedCard.RenderText()
 	if !strings.Contains(resultText, "Session deleted: One") {
 		t.Fatalf("result text = %q, want deleted session line", resultText)
@@ -2786,10 +2803,10 @@ func TestDeleteMode_SubmitBlocksActiveSession(t *testing.T) {
 	if len(agent.deleted) != 0 {
 		t.Fatalf("deleted = %v, want none", agent.deleted)
 	}
-	if len(p.refreshedCards) == 0 {
+	if len(p.getRefreshedCards()) == 0 {
 		t.Fatal("expected refreshed result card via RefreshCard")
 	}
-	pushedCard := p.refreshedCards[len(p.refreshedCards)-1]
+	pushedCard := p.getRefreshedCards()[len(p.getRefreshedCards())-1]
 	if !strings.Contains(pushedCard.RenderText(), "Cannot delete the currently active session") {
 		t.Fatalf("result text = %q, want active-session warning", pushedCard.RenderText())
 	}
@@ -2862,10 +2879,11 @@ func TestDeleteMode_FormSubmitShowsConfirmThenDeletes(t *testing.T) {
 	if got, want := strings.Join(agent.deleted, ","), "session-1,session-3"; got != want {
 		t.Fatalf("deleted = %q, want %q", got, want)
 	}
-	if len(p.refreshedCards) == 0 {
+	refreshed := p.getRefreshedCards()
+	if len(refreshed) == 0 {
 		t.Fatal("expected pushed result card via RefreshCard")
 	}
-	pushedCard := p.refreshedCards[len(p.refreshedCards)-1]
+	pushedCard := refreshed[len(refreshed)-1]
 	if !strings.Contains(pushedCard.RenderText(), "Session deleted: One") {
 		t.Fatalf("result text = %q, want delete result", pushedCard.RenderText())
 	}
