@@ -218,9 +218,10 @@ func inferLegacyEntryKind(entry string) ProgressCardEntryKind {
 // compactProgressWriter coalesces intermediate progress (thinking/tool-use)
 // into one editable message for platforms that support message updates.
 type compactProgressWriter struct {
-	ctx      context.Context
-	platform Platform
-	replyCtx any
+	ctx       context.Context
+	platform  Platform
+	replyCtx  any
+	transform func(string) string
 
 	starter PreviewStarter
 	updater MessageUpdater
@@ -309,11 +310,12 @@ func SuppressStandaloneToolResultEvent(p Platform, display DisplayCfg) bool {
 	return progressStyleFor(p, display) == progressStyleLegacy
 }
 
-func newCompactProgressWriter(ctx context.Context, p Platform, replyCtx any, agentName string, lang Language, display DisplayCfg) *compactProgressWriter {
+func newCompactProgressWriter(ctx context.Context, p Platform, replyCtx any, agentName string, lang Language, display DisplayCfg, transform func(string) string) *compactProgressWriter {
 	w := &compactProgressWriter{
 		ctx:        ctx,
 		platform:   p,
 		replyCtx:   replyCtx,
+		transform:  transform,
 		style:      progressStyleFor(p, display),
 		state:      ProgressCardStateRunning,
 		agentName:  normalizeProgressAgentLabel(agentName),
@@ -404,6 +406,17 @@ func (w *compactProgressWriter) AppendStructured(item ProgressCardEntry, fallbac
 	}
 	if fallback == "" {
 		fallback = progressFallbackText(item)
+	}
+	switch item.Kind {
+	case ProgressEntryThinking, ProgressEntryError, ProgressEntryInfo:
+		if w.transform != nil {
+			if item.Text != "" {
+				item.Text = w.transform(item.Text)
+			}
+			if fallback != "" {
+				fallback = w.transform(fallback)
+			}
+		}
 	}
 	if fallback == "" {
 		fallback = item.Text
