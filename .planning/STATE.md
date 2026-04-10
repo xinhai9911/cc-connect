@@ -28,4 +28,4 @@ Last activity: 2026-04-10 - Completed quick task 260410-fjg: 优化飞书卡片�
 
 | # | Description | Date | Commit | Directory |
 |---|-------------|------|--------|-----------|
-| 260410-fjg | 优化飞书卡片模式下 /model 切换反馈 | 2026-04-10 | pending | [260410-fjg-model-delete-xxx](./quick/260410-fjg-model-delete-xxx/) |
+| 260410-fjg | 优化飞书卡片模式下 /model 切换反馈 | 2026-04-10 | e43cc7c | [260410-fjg-model-delete-xxx](./quick/260410-fjg-model-delete-xxx/) |
