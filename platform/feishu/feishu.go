@@ -445,6 +445,14 @@ func (p *Platform) onCardAction(event *callback.CardActionTriggerEvent) (*callba
 
 	// nav: / act: — synchronous card update
 	if strings.HasPrefix(actionVal, "nav:") || strings.HasPrefix(actionVal, "act:") {
+		if messageID != "" {
+			p.cardActionMsgMu.Lock()
+			if p.cardActionMsgIDs == nil {
+				p.cardActionMsgIDs = make(map[string]string)
+			}
+			p.cardActionMsgIDs[sessionKey] = messageID
+			p.cardActionMsgMu.Unlock()
+		}
 		// Feishu uses native form checker for delete-mode toggle,
 		// so return a toast without calling cardNavHandler to avoid a full card refresh.
 		if strings.HasPrefix(actionVal, "act:/delete-mode toggle ") {
@@ -455,39 +463,9 @@ func (p *Platform) onCardAction(event *callback.CardActionTriggerEvent) (*callba
 				},
 			}, nil
 		}
-		if strings.HasPrefix(actionVal, "act:/model ") {
-			cmdText := strings.TrimPrefix(actionVal, "act:")
-			rctx := replyContext{messageID: messageID, chatID: chatID, sessionKey: sessionKey}
-			go p.handler(p.dispatchPlatform(), &core.Message{
-				SessionKey: sessionKey,
-				Platform:   p.platformName,
-				UserID:     userID,
-				UserName:   p.resolveUserName(userID),
-				ChatName:   p.resolveChatName(chatID),
-				Content:    cmdText,
-				ReplyCtx:   rctx,
-			})
-			return &callback.CardActionTriggerResponse{
-				Toast: &callback.Toast{
-					Type:    "info",
-					Content: "正在切换模型（Switching model...）",
-				},
-			}, nil
-		}
 		if p.cardNavHandler != nil {
 			card := p.cardNavHandler(actionVal, sessionKey)
 			if card != nil {
-				// Track the messageID so that async operations (e.g.
-				// delete-mode) can later refresh this card in-place
-				// via RefreshCard / Patch API.
-				if messageID != "" {
-					p.cardActionMsgMu.Lock()
-					if p.cardActionMsgIDs == nil {
-						p.cardActionMsgIDs = make(map[string]string)
-					}
-					p.cardActionMsgIDs[sessionKey] = messageID
-					p.cardActionMsgMu.Unlock()
-				}
 				return &callback.CardActionTriggerResponse{
 					Card: &callback.Card{
 						Type: "raw",
