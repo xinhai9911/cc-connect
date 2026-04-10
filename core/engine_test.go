@@ -6005,25 +6005,16 @@ func TestHandleCardNav_ModelSwitchesAndRefreshesCard(t *testing.T) {
 	sessionKey := "feishu:channel1:user1"
 	card := e.handleCardNav("act:/model new-model", sessionKey)
 	if card == nil {
-		t.Fatal("expected immediate switching card")
+		t.Fatal("expected immediate result card")
 	}
-	if text := card.RenderText(); !strings.Contains(text, "Switching model to `new-model`...") {
-		t.Fatalf("switching card = %q", text)
-	}
-
-	deadline := time.Now().Add(2 * time.Second)
-	for len(p.getRefreshedCards()) == 0 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	refreshed := p.getRefreshedCards()
-	if len(refreshed) == 0 {
-		t.Fatal("expected refreshed result card")
-	}
-	if text := refreshed[len(refreshed)-1].RenderText(); !strings.Contains(text, "Model switched to `new-model`.") {
+	if text := card.RenderText(); !strings.Contains(text, "Model switched to `new-model`.") {
 		t.Fatalf("result card = %q", text)
 	}
 	if agent.model != "new-model" {
 		t.Fatalf("model = %q, want new-model", agent.model)
+	}
+	if refreshed := p.getRefreshedCards(); len(refreshed) != 0 {
+		t.Fatalf("unexpected async refreshed cards: %d", len(refreshed))
 	}
 }
 
@@ -6058,12 +6049,10 @@ func TestHandleCardNav_ModelUsesWorkspaceContext(t *testing.T) {
 
 	card := e.handleCardNav("act:/model switch 1", sessionKey)
 	if card == nil {
-		t.Fatal("expected immediate switching card")
+		t.Fatal("expected immediate result card")
 	}
-
-	deadline := time.Now().Add(2 * time.Second)
-	for len(p.getRefreshedCards()) == 0 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
+	if text := card.RenderText(); !strings.Contains(text, "gpt-4.1") {
+		t.Fatalf("result card = %q, want switched workspace model", text)
 	}
 
 	if wsAgent.model != "gpt-4.1" {
@@ -6078,12 +6067,8 @@ func TestHandleCardNav_ModelUsesWorkspaceContext(t *testing.T) {
 	if got := e.sessions.GetOrCreateActive(sessionKey).AgentSessionID; got != "global-session" {
 		t.Fatalf("global session id = %q, want untouched", got)
 	}
-	refreshed := p.getRefreshedCards()
-	if len(refreshed) == 0 {
-		t.Fatal("expected refreshed result card")
-	}
-	if text := refreshed[len(refreshed)-1].RenderText(); !strings.Contains(text, "gpt-4.1") {
-		t.Fatalf("result card = %q, want switched workspace model", text)
+	if refreshed := p.getRefreshedCards(); len(refreshed) != 0 {
+		t.Fatalf("unexpected async refreshed cards: %d", len(refreshed))
 	}
 }
 
@@ -6096,19 +6081,38 @@ func TestHandleCardNav_ModelSwitchFailureRefreshesCard(t *testing.T) {
 	sessionKey := "feishu:channel1:user1"
 	card := e.handleCardNav("act:/model broken-model", sessionKey)
 	if card == nil {
-		t.Fatal("expected immediate switching card")
+		t.Fatal("expected immediate failure card")
+	}
+	if text := card.RenderText(); !strings.Contains(text, "Failed to switch model: save model: save failed") {
+		t.Fatalf("failure card = %q", text)
+	}
+	if refreshed := p.getRefreshedCards(); len(refreshed) != 0 {
+		t.Fatalf("unexpected async refreshed cards: %d", len(refreshed))
+	}
+}
+
+func TestHandleCardNav_ModelResultBackReturnsModelCard(t *testing.T) {
+	p := &stubPlatformEngine{n: "plain"}
+	agent := &stubModelModeAgent{model: "gpt-5.4"}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+
+	sessionKey := "feishu:channel1:user1"
+	result := e.renderModelSwitchResultCard("gpt-5.4", nil)
+	buttons := result.CollectButtons()
+	if len(buttons) != 1 || len(buttons[0]) != 1 {
+		t.Fatalf("result buttons = %#v, want single back button", buttons)
+	}
+	if buttons[0][0].Data != "nav:/model" {
+		t.Fatalf("back button value = %q, want nav:/model", buttons[0][0].Data)
 	}
 
-	deadline := time.Now().Add(2 * time.Second)
-	for len(p.getRefreshedCards()) == 0 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
+	card := e.handleCardNav(buttons[0][0].Data, sessionKey)
+	if card == nil {
+		t.Fatal("expected /model card")
 	}
-	refreshed := p.getRefreshedCards()
-	if len(refreshed) == 0 {
-		t.Fatal("expected refreshed failure card")
-	}
-	if text := refreshed[len(refreshed)-1].RenderText(); !strings.Contains(text, "Failed to switch model: save model: save failed") {
-		t.Fatalf("failure card = %q", text)
+	text := card.RenderText()
+	if !strings.Contains(text, "Current model: gpt-5.4") {
+		t.Fatalf("model card text = %q", text)
 	}
 }
 

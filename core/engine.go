@@ -4734,6 +4734,10 @@ func (e *Engine) cardBackButton() CardButton {
 	return DefaultBtn(e.i18n.T(MsgCardBack), "nav:/help")
 }
 
+func (e *Engine) modelCardBackButton() CardButton {
+	return DefaultBtn(e.i18n.T(MsgCardBack), "nav:/model")
+}
+
 func (e *Engine) cardPrevButton(action string) CardButton {
 	return DefaultBtn(e.i18n.T(MsgCardPrev), action)
 }
@@ -6749,6 +6753,10 @@ func (e *Engine) handleCardNav(action string, sessionKey string) *Card {
 		args = strings.TrimSpace(body[i+1:])
 	}
 
+	if prefix == "act" && cmd == "/model" {
+		return e.handleModelCardAction(args, sessionKey)
+	}
+
 	if prefix == "act" {
 		e.executeCardAction(cmd, args, sessionKey)
 	}
@@ -6825,6 +6833,37 @@ func (e *Engine) handleCardNav(action string, sessionKey string) *Card {
 		return e.renderUpgradeCard()
 	}
 	return nil
+}
+
+func (e *Engine) handleModelCardAction(args, sessionKey string) *Card {
+	agent, sessions := e.sessionContextForKey(sessionKey)
+	switcher, ok := agent.(ModelSwitcher)
+	if !ok {
+		return e.simpleCard(e.i18n.T(MsgCardTitleModel), "indigo", e.i18n.T(MsgModelNotSupported))
+	}
+
+	target, ok := parseModelSwitchArgs(strings.Fields(args))
+	if !ok {
+		return e.renderModelCard(sessionKey)
+	}
+	target = strings.TrimSpace(target)
+	if modelSwitchNeedsLookup(target) {
+		fetchCtx, cancel := context.WithTimeout(e.ctx, 3*time.Second)
+		models := switcher.AvailableModels(fetchCtx)
+		target = resolveModelSwitchTarget(target, models)
+		cancel()
+	}
+
+	resolved, err := e.switchModelOnAgent(agent, target, agent == e.agent)
+	e.cleanupInteractiveState(e.interactiveKeyForSessionKey(sessionKey))
+	if err == nil {
+		s := sessions.GetOrCreateActive(sessionKey)
+		s.SetAgentSessionID("", "")
+		s.ClearHistory()
+		sessions.Save()
+	}
+
+	return e.renderModelSwitchResultCard(resolved, err)
 }
 
 // executeCardAction performs the side-effect for act: prefixed actions
@@ -7614,13 +7653,13 @@ func (e *Engine) renderModelSwitchResultCard(target string, err error) *Card {
 		return NewCard().
 			Title(e.i18n.T(MsgCardTitleModel), "red").
 			Markdown(e.i18n.Tf(MsgModelCardSwitchFailed, err)).
-			Buttons(e.cardBackButton()).
+			Buttons(e.modelCardBackButton()).
 			Build()
 	}
 	return NewCard().
 		Title(e.i18n.T(MsgCardTitleModel), "green").
 		Markdown(e.i18n.Tf(MsgModelCardSwitched, target)).
-		Buttons(e.cardBackButton()).
+		Buttons(e.modelCardBackButton()).
 		Build()
 }
 
