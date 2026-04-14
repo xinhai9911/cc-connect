@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -33,6 +34,20 @@ type SendRequest struct {
 	Message    string            `json:"message"`
 	Images     []ImageAttachment `json:"images,omitempty"`
 	Files      []FileAttachment  `json:"files,omitempty"`
+}
+
+// InjectRequest is the JSON body for POST /inject.
+// It delivers a synthetic inbound message into a target session so the
+// project agent handles it as part of the normal conversation flow.
+type InjectRequest struct {
+	Project     string `json:"project"`
+	SessionKey  string `json:"session_key"`
+	Message     string `json:"message"`
+	Source      string `json:"source,omitempty"`
+	UserID      string `json:"user_id,omitempty"`
+	UserName    string `json:"user_name,omitempty"`
+	SessionMode string `json:"session_mode,omitempty"`
+	Mode        string `json:"mode,omitempty"`
 }
 
 // NewAPIServer creates an API server on a Unix socket.
@@ -62,6 +77,7 @@ func NewAPIServer(dataDir string) (*APIServer, error) {
 		engines:    make(map[string]*Engine),
 	}
 	s.mux.HandleFunc("/send", s.handleSend)
+	s.mux.HandleFunc("/inject", s.handleInject)
 	s.mux.HandleFunc("/sessions", s.handleSessions)
 	s.mux.HandleFunc("/cron/add", s.handleCronAdd)
 	s.mux.HandleFunc("/cron/list", s.handleCronList)
@@ -173,6 +189,82 @@ func (s *APIServer) handleSend(w http.ResponseWriter, r *http.Request) {
 	}
 
 	apiJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *APIServer) handleInject(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+
+	const maxInjectBody = 1 << 20 // 1 MB
+	var req InjectRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, maxInjectBody)).Decode(&req); err != nil {
+		http.Error(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if strings.TrimSpace(req.Message) == "" {
+		http.Error(w, "message is required", http.StatusBadRequest)
+		return
+	}
+	req.SessionMode = NormalizeCronSessionMode(req.SessionMode)
+	if req.SessionMode != "" && req.SessionMode != "new_per_run" {
+		http.Error(w, fmt.Sprintf("invalid session_mode %q", req.SessionMode), http.StatusBadRequest)
+		return
+	}
+
+	s.mu.RLock()
+	engine, ok := s.engines[req.Project]
+	s.mu.RUnlock()
+
+	if !ok {
+		s.mu.RLock()
+		if len(s.engines) == 1 {
+			for _, e := range s.engines {
+				engine = e
+				ok = true
+			}
+		}
+		s.mu.RUnlock()
+	}
+
+	if !ok {
+		http.Error(w, fmt.Sprintf("project %q not found", req.Project), http.StatusNotFound)
+		return
+	}
+
+	if req.UserID == "" || req.UserName == "" {
+		userID, userName := defaultInjectIdentity(req.Source)
+		if req.UserID == "" {
+			req.UserID = userID
+		}
+		if req.UserName == "" {
+			req.UserName = userName
+		}
+	}
+
+	if err := engine.ExecuteInjectedMessage(&req); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	apiJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func defaultInjectIdentity(source string) (string, string) {
+	src := strings.TrimSpace(strings.ToLower(source))
+	switch src {
+	case "", "inject":
+		return "inject", "Inject"
+	case "monitor":
+		return "monitor", "Monitor"
+	case "heartbeat":
+		return "heartbeat", "Heartbeat"
+	case "scheduler", "cron":
+		return "scheduler", "Scheduler"
+	default:
+		return src, source
+	}
 }
 
 func (s *APIServer) handleSessions(w http.ResponseWriter, r *http.Request) {

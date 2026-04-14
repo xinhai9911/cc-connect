@@ -8952,6 +8952,70 @@ func TestExecuteCronJob_WorkspacePrefixedSessionKey(t *testing.T) {
 	}
 }
 
+func TestExecuteInjectedMessage_ReuseSession(t *testing.T) {
+	platform := &stubProactiveSendPlatform{
+		stubMediaPlatform: stubMediaPlatform{stubPlatformEngine: stubPlatformEngine{n: "lark"}},
+	}
+	agentSession := newResultAgentSession("monitor handled")
+	agent := &resultAgent{session: agentSession}
+
+	e := NewEngine("test", agent, []Platform{platform}, "", LangEnglish)
+	defer e.cancel()
+
+	req := &InjectRequest{
+		SessionKey: "lark:chat-1:user-1",
+		Message:    "Monitor event: analyze this.",
+		UserID:     "monitor",
+		UserName:   "Monitor",
+	}
+	if err := e.ExecuteInjectedMessage(req); err != nil {
+		t.Fatalf("ExecuteInjectedMessage() error = %v", err)
+	}
+	if platform.reconstructKey != "lark:chat-1:user-1" {
+		t.Fatalf("ReconstructReplyCtx key = %q, want lark:chat-1:user-1", platform.reconstructKey)
+	}
+	if got := platform.getSent(); len(got) != 1 || got[0] != "monitor handled" {
+		t.Fatalf("sent text = %#v, want final agent reply", got)
+	}
+	if len(agentSession.sentPrompts) != 1 || !strings.Contains(agentSession.sentPrompts[0], "Monitor event") {
+		t.Fatalf("agent prompts = %#v, want injected monitor prompt", agentSession.sentPrompts)
+	}
+	if got := len(e.sessions.ListSessions("lark:chat-1:user-1")); got != 1 {
+		t.Fatalf("session count = %d, want 1 reused active session", got)
+	}
+}
+
+func TestExecuteInjectedMessage_NewPerRun(t *testing.T) {
+	platform := &stubProactiveSendPlatform{
+		stubMediaPlatform: stubMediaPlatform{stubPlatformEngine: stubPlatformEngine{n: "lark"}},
+	}
+	agentSession := newResultAgentSession("fresh monitor handled")
+	agent := &resultAgent{session: agentSession}
+
+	e := NewEngine("test", agent, []Platform{platform}, "", LangEnglish)
+	defer e.cancel()
+
+	req := &InjectRequest{
+		SessionKey:  "lark:chat-1:user-1",
+		Message:     "Run isolated monitor analysis.",
+		UserID:      "monitor",
+		UserName:    "Monitor",
+		SessionMode: "new_per_run",
+	}
+	if err := e.ExecuteInjectedMessage(req); err != nil {
+		t.Fatalf("ExecuteInjectedMessage() error = %v", err)
+	}
+	if got := platform.getSent(); len(got) != 1 || got[0] != "fresh monitor handled" {
+		t.Fatalf("sent text = %#v, want final agent reply", got)
+	}
+	if got := len(e.sessions.ListSessions("lark:chat-1:user-1")); got != 1 {
+		t.Fatalf("session count = %d, want 1 side session for new_per_run", got)
+	}
+	if _, ok := e.sessions.activeSession["lark:chat-1:user-1"]; ok {
+		t.Fatalf("active session unexpectedly set for new_per_run")
+	}
+}
+
 func TestExtractSessionKeyParts(t *testing.T) {
 	tests := []struct {
 		name         string

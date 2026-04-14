@@ -211,8 +211,8 @@ type Engine struct {
 
 	// Terminal observation (--observe)
 	observeEnabled    bool
-	observeProjectDir string             // ~/.claude/projects/{projectKey}
-	observeSessionKey string             // e.g. "slack:C123:U456" — target for forwarding
+	observeProjectDir string // ~/.claude/projects/{projectKey}
+	observeSessionKey string // e.g. "slack:C123:U456" — target for forwarding
 	observeCancel     context.CancelFunc
 
 	// Interactive agent session management
@@ -1109,6 +1109,83 @@ func (e *Engine) ExecuteHeartbeat(sessionKey, prompt string, silent bool) error 
 	}
 
 	e.processInteractiveMessage(targetPlatform, msg, session)
+	return nil
+}
+
+// ExecuteInjectedMessage runs a synthetic inbound message through the normal
+// interactive session pipeline. Unlike SendToSession, this enters the target
+// session as new input for the agent to process.
+func (e *Engine) ExecuteInjectedMessage(req *InjectRequest) error {
+	if req == nil {
+		return fmt.Errorf("inject request is nil")
+	}
+
+	sessionKey := req.SessionKey
+	platformName := ""
+	if idx := strings.Index(sessionKey, ":"); idx > 0 {
+		platformName = sessionKey[:idx]
+	}
+
+	var targetPlatform Platform
+	for _, p := range e.platforms {
+		if p.Name() == platformName {
+			targetPlatform = p
+			break
+		}
+	}
+	if targetPlatform == nil {
+		for _, p := range e.platforms {
+			needle := ":" + p.Name() + ":"
+			if idx := strings.Index(sessionKey, needle); idx >= 0 {
+				targetPlatform = p
+				platformName = p.Name()
+				sessionKey = sessionKey[idx+1:]
+				break
+			}
+		}
+	}
+	if targetPlatform == nil {
+		return fmt.Errorf("platform %q not found for session %q", platformName, sessionKey)
+	}
+
+	rc, ok := targetPlatform.(ReplyContextReconstructor)
+	if !ok {
+		return fmt.Errorf("platform %q does not support proactive messaging (inject)", platformName)
+	}
+
+	replyCtx, err := rc.ReconstructReplyCtx(sessionKey)
+	if err != nil {
+		return fmt.Errorf("reconstruct reply context: %w", err)
+	}
+
+	msg := &Message{
+		SessionKey:   sessionKey,
+		Platform:     platformName,
+		UserID:       req.UserID,
+		UserName:     req.UserName,
+		Content:      req.Message,
+		ReplyCtx:     replyCtx,
+		ModeOverride: req.Mode,
+	}
+
+	useNewSession := NormalizeCronSessionMode(req.SessionMode) == "new_per_run"
+	if useNewSession {
+		session := e.sessions.NewSideSession(sessionKey, "inject")
+		if !session.TryLock() {
+			return fmt.Errorf("session %q is busy", sessionKey)
+		}
+		iKey := fmt.Sprintf("%s#inject:%s", sessionKey, session.ID)
+		e.processInteractiveMessageWith(targetPlatform, msg, session, e.agent, e.sessions, iKey, "", sessionKey)
+		e.cleanupInteractiveState(iKey)
+		return nil
+	}
+
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	if !session.TryLock() {
+		return fmt.Errorf("session %q is busy", sessionKey)
+	}
+
+	e.processInteractiveMessageWith(targetPlatform, msg, session, e.agent, e.sessions, sessionKey, "", sessionKey)
 	return nil
 }
 

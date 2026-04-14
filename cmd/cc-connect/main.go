@@ -64,6 +64,9 @@ func main() {
 		case "send":
 			runSend(os.Args[2:])
 			return
+		case "inject":
+			runInject(os.Args[2:])
+			return
 		case "cron":
 			runCron(os.Args[2:])
 			return
@@ -1179,6 +1182,9 @@ Commands:
 
   send               Send a message to an active session via internal API
                      (-m <text> | --stdin, -p <project>, -s <session>)
+
+  inject             Inject a synthetic inbound message into an active session
+                     (-m <text> | --stdin, --source <monitor|...>)
 
   cron               Manage scheduled tasks
     add              Create a scheduled task (-c <expr> --prompt <text>)
