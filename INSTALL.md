@@ -758,6 +758,7 @@ The following additional features are available:
 - **Image Messages**: Send images to Claude Code for multimodal analysis
 - **API Provider Management**: Runtime switching between API providers via `/provider` command or CLI
 - **CLI Send**: `cc-connect send` to inject messages into active sessions from external processes
+- **Monitor Trigger Container**: `cc-connect monitor trigger` plus the local Unix socket API for structured watcher-to-session monitor delivery
 
 ## Troubleshooting
 

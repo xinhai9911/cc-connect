@@ -211,8 +211,8 @@ type Engine struct {
 
 	// Terminal observation (--observe)
 	observeEnabled    bool
-	observeProjectDir string             // ~/.claude/projects/{projectKey}
-	observeSessionKey string             // e.g. "slack:C123:U456" — target for forwarding
+	observeProjectDir string // ~/.claude/projects/{projectKey}
+	observeSessionKey string // e.g. "slack:C123:U456" — target for forwarding
 	observeCancel     context.CancelFunc
 
 	// Interactive agent session management
@@ -1112,6 +1112,92 @@ func (e *Engine) ExecuteHeartbeat(sessionKey, prompt string, silent bool) error 
 	return nil
 }
 
+// ExecuteInjectedMessage runs a synthetic inbound message through the normal
+// interactive session pipeline. Unlike SendToSession, this enters the target
+// session as new input for the agent to process.
+func (e *Engine) ExecuteInjectedMessage(req *InjectRequest) error {
+	if req == nil {
+		return fmt.Errorf("inject request is nil")
+	}
+
+	sessionKey := req.SessionKey
+	platformName := ""
+	if idx := strings.Index(sessionKey, ":"); idx > 0 {
+		platformName = sessionKey[:idx]
+	}
+
+	var targetPlatform Platform
+	for _, p := range e.platforms {
+		if p.Name() == platformName {
+			targetPlatform = p
+			break
+		}
+	}
+	if targetPlatform == nil {
+		for _, p := range e.platforms {
+			needle := ":" + p.Name() + ":"
+			if idx := strings.Index(sessionKey, needle); idx >= 0 {
+				targetPlatform = p
+				platformName = p.Name()
+				sessionKey = sessionKey[idx+1:]
+				break
+			}
+		}
+	}
+	if targetPlatform == nil {
+		return fmt.Errorf("platform %q not found for session %q", platformName, sessionKey)
+	}
+
+	rc, ok := targetPlatform.(ReplyContextReconstructor)
+	if !ok {
+		return fmt.Errorf("platform %q does not support proactive messaging (inject)", platformName)
+	}
+
+	replyCtx, err := rc.ReconstructReplyCtx(sessionKey)
+	if err != nil {
+		return fmt.Errorf("reconstruct reply context: %w", err)
+	}
+
+	msg := &Message{
+		SessionKey:   sessionKey,
+		Platform:     platformName,
+		UserID:       req.UserID,
+		UserName:     req.UserName,
+		Content:      req.Message,
+		ReplyCtx:     replyCtx,
+		ModeOverride: req.Mode,
+	}
+
+	useNewSession := NormalizeCronSessionMode(req.SessionMode) == "new_per_run"
+	if useNewSession {
+		session := e.sessions.NewSideSession(sessionKey, "inject")
+		if !session.TryLock() {
+			return fmt.Errorf("session %q is busy", sessionKey)
+		}
+		iKey := fmt.Sprintf("%s#inject:%s", sessionKey, session.ID)
+		e.processInteractiveMessageWith(targetPlatform, msg, session, e.agent, e.sessions, iKey, "", sessionKey)
+		e.cleanupInteractiveState(iKey)
+		return nil
+	}
+
+	agent, sessions := e.sessionContextForKey(sessionKey)
+	interactiveKey := e.interactiveKeyForSessionKey(sessionKey)
+	session := sessions.GetOrCreateActive(sessionKey)
+	if !session.TryLock() {
+		if req.QueueIfBusy && e.queueMessageForBusySession(targetPlatform, msg, interactiveKey, !req.SilentQueue) {
+			if session.TryLock() {
+				go e.drainOrphanedQueue(session, sessions, interactiveKey, agent, "")
+			}
+			return nil
+		}
+		return fmt.Errorf("session %q is busy", sessionKey)
+	}
+
+	e.ensureInteractiveStateForQueueing(interactiveKey, targetPlatform, replyCtx)
+	e.processInteractiveMessageWith(targetPlatform, msg, session, agent, sessions, interactiveKey, "", sessionKey)
+	return nil
+}
+
 func (e *Engine) Start() error {
 	var startErrs []error
 	readyCount := 0
@@ -1490,7 +1576,7 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 		}
 		// Session is busy — try to queue the message for the running turn
 		// so the agent processes it immediately after the current turn ends.
-		if e.queueMessageForBusySession(p, msg, interactiveKey) {
+		if e.queueMessageForBusySession(p, msg, interactiveKey, true) {
 			// Race guard: the drain loop in processInteractiveMessageWith may
 			// have just finished (session unlocked) between our TryLock failure
 			// and the queue append. Re-try TryLock — if it succeeds, no one is
@@ -1576,7 +1662,7 @@ func (e *Engine) maybeAutoResetSessionOnIdle(p Platform, msg *Message, sessions 
 // session is busy. The message is NOT sent to agent stdin at queue time;
 // the event loop sends it after the current turn's EventResult is received.
 // Returns true if the message was successfully queued, false otherwise.
-func (e *Engine) queueMessageForBusySession(p Platform, msg *Message, interactiveKey string) bool {
+func (e *Engine) queueMessageForBusySession(p Platform, msg *Message, interactiveKey string, notify bool) bool {
 	e.interactiveMu.Lock()
 	state, hasState := e.interactiveStates[interactiveKey]
 	e.interactiveMu.Unlock()
@@ -1619,7 +1705,9 @@ func (e *Engine) queueMessageForBusySession(p Platform, msg *Message, interactiv
 		"user", msg.UserName,
 		"queue_depth", queueDepth,
 	)
-	e.reply(p, msg.ReplyCtx, e.i18n.T(MsgMessageQueued))
+	if notify {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgMessageQueued))
+	}
 	return true
 }
 

@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -22,6 +24,7 @@ type APIServer struct {
 	mux        *http.ServeMux
 	engines    map[string]*Engine // project name → engine
 	cron       *CronScheduler
+	monitors   *MonitorStore
 	relay      *RelayManager
 	mu         sync.RWMutex
 }
@@ -33,6 +36,42 @@ type SendRequest struct {
 	Message    string            `json:"message"`
 	Images     []ImageAttachment `json:"images,omitempty"`
 	Files      []FileAttachment  `json:"files,omitempty"`
+}
+
+// InjectRequest is the JSON body for POST /inject.
+// It delivers a synthetic inbound message into a target session so the
+// project agent handles it as part of the normal conversation flow.
+type InjectRequest struct {
+	Project     string `json:"project"`
+	SessionKey  string `json:"session_key"`
+	Message     string `json:"message"`
+	Source      string `json:"source,omitempty"`
+	UserID      string `json:"user_id,omitempty"`
+	UserName    string `json:"user_name,omitempty"`
+	SessionMode string `json:"session_mode,omitempty"`
+	Mode        string `json:"mode,omitempty"`
+	QueueIfBusy bool   `json:"queue_if_busy,omitempty"`
+	SilentQueue bool   `json:"silent_queue,omitempty"`
+}
+
+// MonitorTriggerRequest is the JSON body for POST /monitor/trigger.
+// It provides a higher-level monitor envelope that can be emitted by
+// arbitrary watcher processes and then delivered into a target session.
+type MonitorTriggerRequest struct {
+	Project     string         `json:"project"`
+	SessionKey  string         `json:"session_key"`
+	MonitorID   string         `json:"monitor_id,omitempty"`
+	Source      string         `json:"source,omitempty"`
+	Title       string         `json:"title,omitempty"`
+	Severity    string         `json:"severity,omitempty"`
+	Summary     string         `json:"summary,omitempty"`
+	Details     string         `json:"details,omitempty"`
+	Message     string         `json:"message,omitempty"`
+	Metadata    map[string]any `json:"metadata,omitempty"`
+	Resolved    bool           `json:"resolved,omitempty"`
+	EndReason   string         `json:"end_reason,omitempty"`
+	SessionMode string         `json:"session_mode,omitempty"`
+	Mode        string         `json:"mode,omitempty"`
 }
 
 // NewAPIServer creates an API server on a Unix socket.
@@ -62,6 +101,12 @@ func NewAPIServer(dataDir string) (*APIServer, error) {
 		engines:    make(map[string]*Engine),
 	}
 	s.mux.HandleFunc("/send", s.handleSend)
+	s.mux.HandleFunc("/inject", s.handleInject)
+	s.mux.HandleFunc("/monitor/trigger", s.handleMonitorTrigger)
+	s.mux.HandleFunc("/monitor/register", s.handleMonitorRegister)
+	s.mux.HandleFunc("/monitor/list", s.handleMonitorList)
+	s.mux.HandleFunc("/monitor/info", s.handleMonitorInfo)
+	s.mux.HandleFunc("/monitor/stop", s.handleMonitorStop)
 	s.mux.HandleFunc("/sessions", s.handleSessions)
 	s.mux.HandleFunc("/cron/add", s.handleCronAdd)
 	s.mux.HandleFunc("/cron/list", s.handleCronList)
@@ -98,6 +143,10 @@ func (s *APIServer) RelayManager() *RelayManager {
 
 func (s *APIServer) SetCronScheduler(cs *CronScheduler) {
 	s.cron = cs
+}
+
+func (s *APIServer) SetMonitorStore(ms *MonitorStore) {
+	s.monitors = ms
 }
 
 func (s *APIServer) Start() {
@@ -173,6 +222,255 @@ func (s *APIServer) handleSend(w http.ResponseWriter, r *http.Request) {
 	}
 
 	apiJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *APIServer) handleInject(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+
+	const maxInjectBody = 1 << 20 // 1 MB
+	var req InjectRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, maxInjectBody)).Decode(&req); err != nil {
+		http.Error(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if strings.TrimSpace(req.Message) == "" {
+		http.Error(w, "message is required", http.StatusBadRequest)
+		return
+	}
+	req.SessionMode = NormalizeCronSessionMode(req.SessionMode)
+	if req.SessionMode != "" && req.SessionMode != "new_per_run" {
+		http.Error(w, fmt.Sprintf("invalid session_mode %q", req.SessionMode), http.StatusBadRequest)
+		return
+	}
+
+	s.mu.RLock()
+	engine, ok := s.engines[req.Project]
+	s.mu.RUnlock()
+
+	if !ok {
+		s.mu.RLock()
+		if len(s.engines) == 1 {
+			for _, e := range s.engines {
+				engine = e
+				ok = true
+			}
+		}
+		s.mu.RUnlock()
+	}
+
+	if !ok {
+		http.Error(w, fmt.Sprintf("project %q not found", req.Project), http.StatusNotFound)
+		return
+	}
+
+	if req.UserID == "" || req.UserName == "" {
+		userID, userName := defaultInjectIdentity(req.Source)
+		if req.UserID == "" {
+			req.UserID = userID
+		}
+		if req.UserName == "" {
+			req.UserName = userName
+		}
+	}
+
+	if err := engine.ExecuteInjectedMessage(&req); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	apiJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func defaultInjectIdentity(source string) (string, string) {
+	src := strings.TrimSpace(strings.ToLower(source))
+	switch src {
+	case "", "inject":
+		return "inject", "Inject"
+	case "monitor":
+		return "monitor", "Monitor"
+	case "heartbeat":
+		return "heartbeat", "Heartbeat"
+	case "scheduler", "cron":
+		return "scheduler", "Scheduler"
+	default:
+		return src, source
+	}
+}
+
+func (s *APIServer) handleMonitorTrigger(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+
+	const maxMonitorBody = 1 << 20 // 1 MB
+	var req MonitorTriggerRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, maxMonitorBody)).Decode(&req); err != nil {
+		http.Error(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if strings.TrimSpace(req.MonitorID) != "" {
+		if s.monitors == nil {
+			http.Error(w, "monitor store not available", http.StatusServiceUnavailable)
+			return
+		}
+		spec, err := s.monitors.CheckTrigger(req.MonitorID, req.Project, req.SessionKey)
+		if err != nil {
+			status := http.StatusConflict
+			if errors.Is(err, ErrMonitorNotFound) {
+				status = http.StatusNotFound
+			}
+			apiJSON(w, status, map[string]any{
+				"status":     "suppressed",
+				"reason":     err.Error(),
+				"monitor_id": req.MonitorID,
+			})
+			return
+		}
+		if req.Project == "" {
+			req.Project = spec.Project
+		}
+		if req.SessionKey == "" {
+			req.SessionKey = spec.SessionKey
+		}
+		if req.Source == "" {
+			req.Source = spec.Source
+		}
+		if req.Title == "" {
+			req.Title = spec.Title
+		}
+		if len(req.Metadata) == 0 && len(spec.Metadata) > 0 {
+			req.Metadata = spec.Metadata
+		}
+	}
+
+	injectReq, err := BuildMonitorInjectRequest(&req)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	s.mu.RLock()
+	engine, ok := s.engines[injectReq.Project]
+	s.mu.RUnlock()
+	if !ok {
+		s.mu.RLock()
+		if len(s.engines) == 1 {
+			for _, e := range s.engines {
+				engine = e
+				ok = true
+			}
+		}
+		s.mu.RUnlock()
+	}
+	if !ok {
+		http.Error(w, fmt.Sprintf("project %q not found", injectReq.Project), http.StatusNotFound)
+		return
+	}
+
+	if err := engine.ExecuteInjectedMessage(injectReq); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if strings.TrimSpace(req.MonitorID) != "" && s.monitors != nil {
+		if _, err := s.monitors.RecordTrigger(req.MonitorID, req.Resolved, req.EndReason); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+	}
+
+	apiJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func BuildMonitorInjectRequest(req *MonitorTriggerRequest) (*InjectRequest, error) {
+	if req == nil {
+		return nil, fmt.Errorf("monitor request is nil")
+	}
+	sessionKey := strings.TrimSpace(req.SessionKey)
+	if sessionKey == "" {
+		return nil, fmt.Errorf("session_key is required")
+	}
+	project := strings.TrimSpace(req.Project)
+	if project == "" {
+		return nil, fmt.Errorf("project is required")
+	}
+	message := strings.TrimSpace(req.Message)
+	if message == "" {
+		message = BuildMonitorMessage(req)
+	}
+	if strings.TrimSpace(message) == "" {
+		return nil, fmt.Errorf("message is required")
+	}
+	return &InjectRequest{
+		Project:     project,
+		SessionKey:  sessionKey,
+		Message:     message,
+		Source:      defaultMonitorSource(req.Source),
+		UserID:      "monitor",
+		UserName:    "Monitor",
+		SessionMode: NormalizeCronSessionMode(req.SessionMode),
+		Mode:        req.Mode,
+		QueueIfBusy: true,
+		SilentQueue: true,
+	}, nil
+}
+
+func defaultMonitorSource(source string) string {
+	src := strings.TrimSpace(source)
+	if src == "" {
+		return "monitor"
+	}
+	return src
+}
+
+func BuildMonitorMessage(req *MonitorTriggerRequest) string {
+	if req == nil {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("This is a synthetic monitor event delivered into the current IM session.\n")
+	if title := strings.TrimSpace(req.Title); title != "" {
+		b.WriteString("Monitor title: ")
+		b.WriteString(title)
+		b.WriteByte('\n')
+	}
+	source := defaultMonitorSource(req.Source)
+	b.WriteString("Monitor source: ")
+	b.WriteString(source)
+	b.WriteByte('\n')
+	if severity := strings.TrimSpace(req.Severity); severity != "" {
+		b.WriteString("Severity: ")
+		b.WriteString(severity)
+		b.WriteByte('\n')
+	}
+	b.WriteString("Triggered at: ")
+	b.WriteString(time.Now().Format(time.RFC3339))
+	b.WriteString("\n\n")
+	if summary := strings.TrimSpace(req.Summary); summary != "" {
+		b.WriteString("Summary:\n")
+		b.WriteString(summary)
+		b.WriteString("\n\n")
+	}
+	if details := strings.TrimSpace(req.Details); details != "" {
+		b.WriteString("Details:\n")
+		b.WriteString(details)
+		b.WriteString("\n\n")
+	}
+	if len(req.Metadata) > 0 {
+		if metadata, err := json.MarshalIndent(req.Metadata, "", "  "); err == nil {
+			b.WriteString("Metadata:\n")
+			b.Write(metadata)
+			b.WriteString("\n\n")
+		}
+	}
+	b.WriteString("Requirements:\n")
+	b.WriteString("- Treat this as a real monitor event entering the current IM session.\n")
+	b.WriteString("- State whether action is needed now.\n")
+	b.WriteString("- If action is needed, give the smallest next step.\n")
+	return strings.TrimSpace(b.String())
 }
 
 func (s *APIServer) handleSessions(w http.ResponseWriter, r *http.Request) {

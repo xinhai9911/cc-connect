@@ -5724,8 +5724,8 @@ func TestQueueMessageForBusySession_FIFODequeue(t *testing.T) {
 	msg1 := &Message{SessionKey: key, Content: "msg1", ReplyCtx: "ctx-msg1"}
 	msg2 := &Message{SessionKey: key, Content: "msg2", ReplyCtx: "ctx-msg2"}
 
-	ok1 := e.queueMessageForBusySession(p, msg1, key)
-	ok2 := e.queueMessageForBusySession(p, msg2, key)
+	ok1 := e.queueMessageForBusySession(p, msg1, key, true)
+	ok2 := e.queueMessageForBusySession(p, msg2, key, true)
 
 	if !ok1 || !ok2 {
 		t.Fatal("expected both messages to be queued successfully")
@@ -5749,6 +5749,56 @@ func TestQueueMessageForBusySession_FIFODequeue(t *testing.T) {
 			state.pendingMessages[0].content, state.pendingMessages[1].content)
 	}
 	state.mu.Unlock()
+}
+
+func TestExecuteInjectedMessage_QueuesBusyMonitorSilently(t *testing.T) {
+	p := &stubProactiveSendPlatform{
+		stubMediaPlatform: stubMediaPlatform{stubPlatformEngine: stubPlatformEngine{n: "lark"}},
+	}
+	sess := newQueuingSession("busy-inject")
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+
+	key := "lark:chat-1:user-1"
+	active := e.sessions.GetOrCreateActive(key)
+	if !active.TryLock() {
+		t.Fatal("failed to lock session for busy state")
+	}
+	defer active.UnlockWithoutUpdate()
+
+	state := &interactiveState{
+		agentSession: sess,
+		platform:     p,
+		replyCtx:     "ctx",
+	}
+	e.interactiveMu.Lock()
+	e.interactiveStates[key] = state
+	e.interactiveMu.Unlock()
+
+	err := e.ExecuteInjectedMessage(&InjectRequest{
+		Project:     "test",
+		SessionKey:  key,
+		Message:     "monitor payload",
+		Source:      "monitor",
+		UserID:      "monitor",
+		UserName:    "Monitor",
+		QueueIfBusy: true,
+		SilentQueue: true,
+	})
+	if err != nil {
+		t.Fatalf("ExecuteInjectedMessage returned error: %v", err)
+	}
+
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if len(state.pendingMessages) != 1 {
+		t.Fatalf("pendingMessages len = %d, want 1", len(state.pendingMessages))
+	}
+	if state.pendingMessages[0].content != "monitor payload" {
+		t.Fatalf("queued content = %q, want monitor payload", state.pendingMessages[0].content)
+	}
+	if got := p.getSent(); len(got) != 0 {
+		t.Fatalf("platform sent = %#v, want no queue notice", got)
+	}
 }
 
 func TestProcessInteractiveEvents_DrainsQueuedMessages(t *testing.T) {
@@ -6081,7 +6131,7 @@ func TestQueueMessageOverflow_DropsOldestAndReturnsfalse(t *testing.T) {
 	// Fill the queue to maxQueuedMessages (5).
 	for i := 0; i < maxQueuedMessages; i++ {
 		msg := &Message{SessionKey: key, Content: fmt.Sprintf("msg-%d", i), ReplyCtx: fmt.Sprintf("ctx-%d", i)}
-		ok := e.queueMessageForBusySession(p, msg, key)
+		ok := e.queueMessageForBusySession(p, msg, key, true)
 		if !ok {
 			t.Fatalf("expected msg-%d to be queued, got false", i)
 		}
@@ -6095,7 +6145,7 @@ func TestQueueMessageOverflow_DropsOldestAndReturnsfalse(t *testing.T) {
 
 	// The 6th message should be rejected (returns false).
 	overflow := &Message{SessionKey: key, Content: "msg-overflow", ReplyCtx: "ctx-overflow"}
-	ok := e.queueMessageForBusySession(p, overflow, key)
+	ok := e.queueMessageForBusySession(p, overflow, key, true)
 	if ok {
 		t.Fatal("expected 6th message to be rejected (queue full)")
 	}
@@ -6123,7 +6173,7 @@ func TestQueueMessage_NoState_ReturnsFalse(t *testing.T) {
 	e := newTestEngine()
 
 	msg := &Message{SessionKey: "nonexistent:key", Content: "hello"}
-	ok := e.queueMessageForBusySession(p, msg, "nonexistent:key")
+	ok := e.queueMessageForBusySession(p, msg, "nonexistent:key", true)
 	if ok {
 		t.Fatal("expected false when no interactive state exists")
 	}
@@ -6146,7 +6196,7 @@ func TestQueueMessage_DeadSession_ReturnsFalse(t *testing.T) {
 	e.interactiveMu.Unlock()
 
 	msg := &Message{SessionKey: key, Content: "hello"}
-	ok := e.queueMessageForBusySession(p, msg, key)
+	ok := e.queueMessageForBusySession(p, msg, key, true)
 	if ok {
 		t.Fatal("expected false for dead session")
 	}
@@ -6171,7 +6221,7 @@ func TestQueueMessage_NilAgentSession_DuringStartup(t *testing.T) {
 	e.interactiveMu.Unlock()
 
 	msg := &Message{SessionKey: key, Content: "queued during startup", ReplyCtx: "ctx-startup"}
-	ok := e.queueMessageForBusySession(p, msg, key)
+	ok := e.queueMessageForBusySession(p, msg, key, true)
 	if !ok {
 		t.Fatal("expected true: messages should be queueable during session startup")
 	}
@@ -8949,6 +8999,70 @@ func TestExecuteCronJob_WorkspacePrefixedSessionKey(t *testing.T) {
 	// Stored session key must remain unchanged.
 	if job.SessionKey != prefixedKey {
 		t.Fatalf("job.SessionKey = %q, want unchanged %q", job.SessionKey, prefixedKey)
+	}
+}
+
+func TestExecuteInjectedMessage_ReuseSession(t *testing.T) {
+	platform := &stubProactiveSendPlatform{
+		stubMediaPlatform: stubMediaPlatform{stubPlatformEngine: stubPlatformEngine{n: "lark"}},
+	}
+	agentSession := newResultAgentSession("monitor handled")
+	agent := &resultAgent{session: agentSession}
+
+	e := NewEngine("test", agent, []Platform{platform}, "", LangEnglish)
+	defer e.cancel()
+
+	req := &InjectRequest{
+		SessionKey: "lark:chat-1:user-1",
+		Message:    "Monitor event: analyze this.",
+		UserID:     "monitor",
+		UserName:   "Monitor",
+	}
+	if err := e.ExecuteInjectedMessage(req); err != nil {
+		t.Fatalf("ExecuteInjectedMessage() error = %v", err)
+	}
+	if platform.reconstructKey != "lark:chat-1:user-1" {
+		t.Fatalf("ReconstructReplyCtx key = %q, want lark:chat-1:user-1", platform.reconstructKey)
+	}
+	if got := platform.getSent(); len(got) != 1 || got[0] != "monitor handled" {
+		t.Fatalf("sent text = %#v, want final agent reply", got)
+	}
+	if len(agentSession.sentPrompts) != 1 || !strings.Contains(agentSession.sentPrompts[0], "Monitor event") {
+		t.Fatalf("agent prompts = %#v, want injected monitor prompt", agentSession.sentPrompts)
+	}
+	if got := len(e.sessions.ListSessions("lark:chat-1:user-1")); got != 1 {
+		t.Fatalf("session count = %d, want 1 reused active session", got)
+	}
+}
+
+func TestExecuteInjectedMessage_NewPerRun(t *testing.T) {
+	platform := &stubProactiveSendPlatform{
+		stubMediaPlatform: stubMediaPlatform{stubPlatformEngine: stubPlatformEngine{n: "lark"}},
+	}
+	agentSession := newResultAgentSession("fresh monitor handled")
+	agent := &resultAgent{session: agentSession}
+
+	e := NewEngine("test", agent, []Platform{platform}, "", LangEnglish)
+	defer e.cancel()
+
+	req := &InjectRequest{
+		SessionKey:  "lark:chat-1:user-1",
+		Message:     "Run isolated monitor analysis.",
+		UserID:      "monitor",
+		UserName:    "Monitor",
+		SessionMode: "new_per_run",
+	}
+	if err := e.ExecuteInjectedMessage(req); err != nil {
+		t.Fatalf("ExecuteInjectedMessage() error = %v", err)
+	}
+	if got := platform.getSent(); len(got) != 1 || got[0] != "fresh monitor handled" {
+		t.Fatalf("sent text = %#v, want final agent reply", got)
+	}
+	if got := len(e.sessions.ListSessions("lark:chat-1:user-1")); got != 1 {
+		t.Fatalf("session count = %d, want 1 side session for new_per_run", got)
+	}
+	if _, ok := e.sessions.activeSession["lark:chat-1:user-1"]; ok {
+		t.Fatalf("active session unexpectedly set for new_per_run")
 	}
 }
 
