@@ -790,6 +790,18 @@ Two stable entry points are available:
 
 Prefer the CLI for shell scripts and ad-hoc monitors. Use the socket API directly from Python / Go / Node processes when invoking the CLI is inconvenient.
 
+For monitors that should outlive one ad-hoc trigger, create an explicit lease first:
+
+```bash
+cc-connect monitor register \
+  --id river-oi \
+  --project my-project \
+  --session "lark:chat_id:user_id" \
+  --title "River OI monitor" \
+  --ends-at 2026-04-16T12:00:00Z \
+  --max-triggers 20
+```
+
 ### CLI examples
 
 ```bash
@@ -804,6 +816,7 @@ cc-connect monitor trigger \
 
 printf '%s\n' '{
   "project": "my-project",
+  "monitor_id": "river-oi",
   "session_key": "lark:chat_id:user_id",
   "source": "river-watcher",
   "title": "RIVER OI spike",
@@ -834,8 +847,25 @@ curl --unix-socket ~/.cc-connect/run/api.sock \
 - The watcher stays deterministic. It decides whether an event should be escalated.
 - `cc-connect monitor trigger` turns that event into a synthetic inbound monitor message.
 - The project agent then handles it inside the IM-facing workflow and replies back normally.
+- If the target session is currently busy with a user turn, the monitor event is queued instead of interrupting that turn.
 - Use `session_mode=reuse` when continuity with the current operator session matters.
 - Use `session_mode=new_per_run` when isolation is safer than continuity.
+- `monitor_id` gates delivery through the monitor lease. Stopped, expired, resolved, or trigger-capped monitors are suppressed before the model is called.
+
+### Ending a monitor explicitly
+
+```bash
+cc-connect monitor stop river-oi --reason "operator_stopped"
+cc-connect monitor info river-oi
+cc-connect monitor list
+```
+
+To stop on a deterministic watcher condition, send the final trigger with `--resolved`:
+
+```bash
+cc-connect monitor trigger --monitor-id river-oi --resolved --end-reason "condition_cleared" \
+  --message "The condition cleared. Reply with one short sentence."
+```
 
 This is the preferred path for Claude-style monitor workflows where IM remains the only human-facing entry and exit.
 

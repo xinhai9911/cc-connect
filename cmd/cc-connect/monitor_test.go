@@ -64,3 +64,35 @@ func TestParseMonitorTriggerArgs_PositionalMessage(t *testing.T) {
 		t.Fatalf("message = %q, want positional message", req.Message)
 	}
 }
+
+func TestParseMonitorTriggerArgs_AllowsMonitorIDOnly(t *testing.T) {
+	req, _, err := parseMonitorTriggerArgs([]string{"--monitor-id", "river-oi", "--resolved"})
+	if err != nil {
+		t.Fatalf("parseMonitorTriggerArgs returned error: %v", err)
+	}
+	if req.MonitorID != "river-oi" {
+		t.Fatalf("monitor_id = %q, want river-oi", req.MonitorID)
+	}
+	if !req.Resolved {
+		t.Fatal("resolved = false, want true")
+	}
+}
+
+func TestParseMonitorRegisterArgs_UsesEnvFallback(t *testing.T) {
+	t.Setenv("CC_PROJECT", "kernel")
+	t.Setenv("CC_SESSION_KEY", "lark:chat-1:user-1")
+	req, _, err := parseMonitorRegisterArgs([]string{
+		"--id", "river-oi",
+		"--title", "River monitor",
+		"--max-triggers", "3",
+	})
+	if err != nil {
+		t.Fatalf("parseMonitorRegisterArgs returned error: %v", err)
+	}
+	if req.Project != "kernel" || req.SessionKey != "lark:chat-1:user-1" {
+		t.Fatalf("env fallback failed: %#v", req)
+	}
+	if req.MaxTriggers == nil || *req.MaxTriggers != 3 {
+		t.Fatalf("max_triggers = %#v, want 3", req.MaxTriggers)
+	}
+}

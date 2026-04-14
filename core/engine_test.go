@@ -5724,8 +5724,8 @@ func TestQueueMessageForBusySession_FIFODequeue(t *testing.T) {
 	msg1 := &Message{SessionKey: key, Content: "msg1", ReplyCtx: "ctx-msg1"}
 	msg2 := &Message{SessionKey: key, Content: "msg2", ReplyCtx: "ctx-msg2"}
 
-	ok1 := e.queueMessageForBusySession(p, msg1, key)
-	ok2 := e.queueMessageForBusySession(p, msg2, key)
+	ok1 := e.queueMessageForBusySession(p, msg1, key, true)
+	ok2 := e.queueMessageForBusySession(p, msg2, key, true)
 
 	if !ok1 || !ok2 {
 		t.Fatal("expected both messages to be queued successfully")
@@ -5749,6 +5749,56 @@ func TestQueueMessageForBusySession_FIFODequeue(t *testing.T) {
 			state.pendingMessages[0].content, state.pendingMessages[1].content)
 	}
 	state.mu.Unlock()
+}
+
+func TestExecuteInjectedMessage_QueuesBusyMonitorSilently(t *testing.T) {
+	p := &stubProactiveSendPlatform{
+		stubMediaPlatform: stubMediaPlatform{stubPlatformEngine: stubPlatformEngine{n: "lark"}},
+	}
+	sess := newQueuingSession("busy-inject")
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+
+	key := "lark:chat-1:user-1"
+	active := e.sessions.GetOrCreateActive(key)
+	if !active.TryLock() {
+		t.Fatal("failed to lock session for busy state")
+	}
+	defer active.UnlockWithoutUpdate()
+
+	state := &interactiveState{
+		agentSession: sess,
+		platform:     p,
+		replyCtx:     "ctx",
+	}
+	e.interactiveMu.Lock()
+	e.interactiveStates[key] = state
+	e.interactiveMu.Unlock()
+
+	err := e.ExecuteInjectedMessage(&InjectRequest{
+		Project:     "test",
+		SessionKey:  key,
+		Message:     "monitor payload",
+		Source:      "monitor",
+		UserID:      "monitor",
+		UserName:    "Monitor",
+		QueueIfBusy: true,
+		SilentQueue: true,
+	})
+	if err != nil {
+		t.Fatalf("ExecuteInjectedMessage returned error: %v", err)
+	}
+
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if len(state.pendingMessages) != 1 {
+		t.Fatalf("pendingMessages len = %d, want 1", len(state.pendingMessages))
+	}
+	if state.pendingMessages[0].content != "monitor payload" {
+		t.Fatalf("queued content = %q, want monitor payload", state.pendingMessages[0].content)
+	}
+	if got := p.getSent(); len(got) != 0 {
+		t.Fatalf("platform sent = %#v, want no queue notice", got)
+	}
 }
 
 func TestProcessInteractiveEvents_DrainsQueuedMessages(t *testing.T) {
@@ -6081,7 +6131,7 @@ func TestQueueMessageOverflow_DropsOldestAndReturnsfalse(t *testing.T) {
 	// Fill the queue to maxQueuedMessages (5).
 	for i := 0; i < maxQueuedMessages; i++ {
 		msg := &Message{SessionKey: key, Content: fmt.Sprintf("msg-%d", i), ReplyCtx: fmt.Sprintf("ctx-%d", i)}
-		ok := e.queueMessageForBusySession(p, msg, key)
+		ok := e.queueMessageForBusySession(p, msg, key, true)
 		if !ok {
 			t.Fatalf("expected msg-%d to be queued, got false", i)
 		}
@@ -6095,7 +6145,7 @@ func TestQueueMessageOverflow_DropsOldestAndReturnsfalse(t *testing.T) {
 
 	// The 6th message should be rejected (returns false).
 	overflow := &Message{SessionKey: key, Content: "msg-overflow", ReplyCtx: "ctx-overflow"}
-	ok := e.queueMessageForBusySession(p, overflow, key)
+	ok := e.queueMessageForBusySession(p, overflow, key, true)
 	if ok {
 		t.Fatal("expected 6th message to be rejected (queue full)")
 	}
@@ -6123,7 +6173,7 @@ func TestQueueMessage_NoState_ReturnsFalse(t *testing.T) {
 	e := newTestEngine()
 
 	msg := &Message{SessionKey: "nonexistent:key", Content: "hello"}
-	ok := e.queueMessageForBusySession(p, msg, "nonexistent:key")
+	ok := e.queueMessageForBusySession(p, msg, "nonexistent:key", true)
 	if ok {
 		t.Fatal("expected false when no interactive state exists")
 	}
@@ -6146,7 +6196,7 @@ func TestQueueMessage_DeadSession_ReturnsFalse(t *testing.T) {
 	e.interactiveMu.Unlock()
 
 	msg := &Message{SessionKey: key, Content: "hello"}
-	ok := e.queueMessageForBusySession(p, msg, key)
+	ok := e.queueMessageForBusySession(p, msg, key, true)
 	if ok {
 		t.Fatal("expected false for dead session")
 	}
@@ -6171,7 +6221,7 @@ func TestQueueMessage_NilAgentSession_DuringStartup(t *testing.T) {
 	e.interactiveMu.Unlock()
 
 	msg := &Message{SessionKey: key, Content: "queued during startup", ReplyCtx: "ctx-startup"}
-	ok := e.queueMessageForBusySession(p, msg, key)
+	ok := e.queueMessageForBusySession(p, msg, key, true)
 	if !ok {
 		t.Fatal("expected true: messages should be queueable during session startup")
 	}

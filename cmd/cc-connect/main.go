@@ -661,6 +661,10 @@ func main() {
 	if err != nil {
 		slog.Warn("cron store unavailable", "error", err)
 	}
+	monitorStore, err := core.NewMonitorStore(cfg.DataDir)
+	if err != nil {
+		slog.Warn("monitor store unavailable", "error", err)
+	}
 	var cronSched *core.CronScheduler
 	if cronStore != nil {
 		cronSched = core.NewCronScheduler(cronStore)
@@ -909,6 +913,9 @@ func main() {
 		}
 		if cronSched != nil {
 			apiSrv.SetCronScheduler(cronSched)
+		}
+		if monitorStore != nil {
+			apiSrv.SetMonitorStore(monitorStore)
 		}
 		apiSrv.Start()
 	}

@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -23,6 +24,7 @@ type APIServer struct {
 	mux        *http.ServeMux
 	engines    map[string]*Engine // project name → engine
 	cron       *CronScheduler
+	monitors   *MonitorStore
 	relay      *RelayManager
 	mu         sync.RWMutex
 }
@@ -48,6 +50,8 @@ type InjectRequest struct {
 	UserName    string `json:"user_name,omitempty"`
 	SessionMode string `json:"session_mode,omitempty"`
 	Mode        string `json:"mode,omitempty"`
+	QueueIfBusy bool   `json:"queue_if_busy,omitempty"`
+	SilentQueue bool   `json:"silent_queue,omitempty"`
 }
 
 // MonitorTriggerRequest is the JSON body for POST /monitor/trigger.
@@ -56,6 +60,7 @@ type InjectRequest struct {
 type MonitorTriggerRequest struct {
 	Project     string         `json:"project"`
 	SessionKey  string         `json:"session_key"`
+	MonitorID   string         `json:"monitor_id,omitempty"`
 	Source      string         `json:"source,omitempty"`
 	Title       string         `json:"title,omitempty"`
 	Severity    string         `json:"severity,omitempty"`
@@ -63,6 +68,8 @@ type MonitorTriggerRequest struct {
 	Details     string         `json:"details,omitempty"`
 	Message     string         `json:"message,omitempty"`
 	Metadata    map[string]any `json:"metadata,omitempty"`
+	Resolved    bool           `json:"resolved,omitempty"`
+	EndReason   string         `json:"end_reason,omitempty"`
 	SessionMode string         `json:"session_mode,omitempty"`
 	Mode        string         `json:"mode,omitempty"`
 }
@@ -96,6 +103,10 @@ func NewAPIServer(dataDir string) (*APIServer, error) {
 	s.mux.HandleFunc("/send", s.handleSend)
 	s.mux.HandleFunc("/inject", s.handleInject)
 	s.mux.HandleFunc("/monitor/trigger", s.handleMonitorTrigger)
+	s.mux.HandleFunc("/monitor/register", s.handleMonitorRegister)
+	s.mux.HandleFunc("/monitor/list", s.handleMonitorList)
+	s.mux.HandleFunc("/monitor/info", s.handleMonitorInfo)
+	s.mux.HandleFunc("/monitor/stop", s.handleMonitorStop)
 	s.mux.HandleFunc("/sessions", s.handleSessions)
 	s.mux.HandleFunc("/cron/add", s.handleCronAdd)
 	s.mux.HandleFunc("/cron/list", s.handleCronList)
@@ -132,6 +143,10 @@ func (s *APIServer) RelayManager() *RelayManager {
 
 func (s *APIServer) SetCronScheduler(cs *CronScheduler) {
 	s.cron = cs
+}
+
+func (s *APIServer) SetMonitorStore(ms *MonitorStore) {
+	s.monitors = ms
 }
 
 func (s *APIServer) Start() {
@@ -297,6 +312,40 @@ func (s *APIServer) handleMonitorTrigger(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
 		return
 	}
+	if strings.TrimSpace(req.MonitorID) != "" {
+		if s.monitors == nil {
+			http.Error(w, "monitor store not available", http.StatusServiceUnavailable)
+			return
+		}
+		spec, err := s.monitors.CheckTrigger(req.MonitorID, req.Project, req.SessionKey)
+		if err != nil {
+			status := http.StatusConflict
+			if errors.Is(err, ErrMonitorNotFound) {
+				status = http.StatusNotFound
+			}
+			apiJSON(w, status, map[string]any{
+				"status":     "suppressed",
+				"reason":     err.Error(),
+				"monitor_id": req.MonitorID,
+			})
+			return
+		}
+		if req.Project == "" {
+			req.Project = spec.Project
+		}
+		if req.SessionKey == "" {
+			req.SessionKey = spec.SessionKey
+		}
+		if req.Source == "" {
+			req.Source = spec.Source
+		}
+		if req.Title == "" {
+			req.Title = spec.Title
+		}
+		if len(req.Metadata) == 0 && len(spec.Metadata) > 0 {
+			req.Metadata = spec.Metadata
+		}
+	}
 
 	injectReq, err := BuildMonitorInjectRequest(&req)
 	if err != nil {
@@ -325,6 +374,12 @@ func (s *APIServer) handleMonitorTrigger(w http.ResponseWriter, r *http.Request)
 	if err := engine.ExecuteInjectedMessage(injectReq); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
+	}
+	if strings.TrimSpace(req.MonitorID) != "" && s.monitors != nil {
+		if _, err := s.monitors.RecordTrigger(req.MonitorID, req.Resolved, req.EndReason); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 	}
 
 	apiJSON(w, http.StatusOK, map[string]string{"status": "ok"})
@@ -358,6 +413,8 @@ func BuildMonitorInjectRequest(req *MonitorTriggerRequest) (*InjectRequest, erro
 		UserName:    "Monitor",
 		SessionMode: NormalizeCronSessionMode(req.SessionMode),
 		Mode:        req.Mode,
+		QueueIfBusy: true,
+		SilentQueue: true,
 	}, nil
 }
 
