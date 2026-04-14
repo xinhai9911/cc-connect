@@ -67,6 +67,9 @@ func main() {
 		case "inject":
 			runInject(os.Args[2:])
 			return
+		case "monitor":
+			runMonitor(os.Args[2:])
+			return
 		case "cron":
 			runCron(os.Args[2:])
 			return
@@ -1185,6 +1188,9 @@ Commands:
 
   inject             Inject a synthetic inbound message into an active session
                      (-m <text> | --stdin, --source <monitor|...>)
+
+  monitor            Deliver generic monitor events into an active session
+    trigger          Send a monitor event envelope (JSON or flags)
 
   cron               Manage scheduled tasks
     add              Create a scheduled task (-c <expr> --prompt <text>)

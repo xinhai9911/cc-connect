@@ -779,6 +779,68 @@ Claude Code auto-creates the cron job. For other agents that rely on memory file
 
 ---
 
+## Monitor Trigger Container
+
+Use monitor trigger when a deterministic watcher should decide **when** to escalate, but the resulting analysis should still flow back through the same IM conversation.
+
+Two stable entry points are available:
+
+- High-level container: `cc-connect monitor trigger`
+- Low-level local API: `POST /monitor/trigger` on the Unix socket API
+
+Prefer the CLI for shell scripts and ad-hoc monitors. Use the socket API directly from Python / Go / Node processes when invoking the CLI is inconvenient.
+
+### CLI examples
+
+```bash
+cc-connect monitor trigger \
+  --project my-project \
+  --session "lark:chat_id:user_id" \
+  --source ci \
+  --title "CI failure" \
+  --severity warning \
+  --summary "main build failed" \
+  --details "job #3812 failed at test step"
+
+printf '%s\n' '{
+  "project": "my-project",
+  "session_key": "lark:chat_id:user_id",
+  "source": "river-watcher",
+  "title": "RIVER OI spike",
+  "summary": "OI moved +25% in 5m",
+  "details": "Funding flat, spot lagging"
+}' | cc-connect monitor trigger --stdin-json
+```
+
+### Unix socket API example
+
+```bash
+curl --unix-socket ~/.cc-connect/run/api.sock \
+  -X POST http://unix/monitor/trigger \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "project": "my-project",
+    "session_key": "lark:chat_id:user_id",
+    "source": "price-watcher",
+    "title": "BTC breakout",
+    "severity": "info",
+    "summary": "BTC crossed the upper range",
+    "details": "Volume expanded and funding stayed neutral"
+  }'
+```
+
+### Semantics
+
+- The watcher stays deterministic. It decides whether an event should be escalated.
+- `cc-connect monitor trigger` turns that event into a synthetic inbound monitor message.
+- The project agent then handles it inside the IM-facing workflow and replies back normally.
+- Use `session_mode=reuse` when continuity with the current operator session matters.
+- Use `session_mode=new_per_run` when isolation is safer than continuity.
+
+This is the preferred path for Claude-style monitor workflows where IM remains the only human-facing entry and exit.
+
+---
+
 ## Multi-Bot Relay
 
 Cross-platform bot communication in group chats.

@@ -694,6 +694,68 @@ Claude Code 会自动创建定时任务。对依赖记忆文件的其他 Agent�
 
 ---
 
+## Monitor 触发容器
+
+当外部 watcher 负责判断“什么时候值得打扰”，而最终给用户的结论仍然要回到同一条 IM 会话时，应该使用 monitor trigger。
+
+现在有两层稳定入口：
+
+- 高层容器：`cc-connect monitor trigger`
+- 低层本地 API：Unix socket 上的 `POST /monitor/trigger`
+
+shell 脚本和临时监控优先用 CLI；Python / Go / Node 这类常驻进程如果不方便起 CLI，可以直接打本地 socket API。
+
+### CLI 示例
+
+```bash
+cc-connect monitor trigger \
+  --project my-project \
+  --session "lark:chat_id:user_id" \
+  --source ci \
+  --title "CI failure" \
+  --severity warning \
+  --summary "main build failed" \
+  --details "job #3812 failed at test step"
+
+printf '%s\n' '{
+  "project": "my-project",
+  "session_key": "lark:chat_id:user_id",
+  "source": "river-watcher",
+  "title": "RIVER OI spike",
+  "summary": "5 分钟内 OI 上升 25%",
+  "details": "资金费率平，现货滞后"
+}' | cc-connect monitor trigger --stdin-json
+```
+
+### Unix socket API 示例
+
+```bash
+curl --unix-socket ~/.cc-connect/run/api.sock \
+  -X POST http://unix/monitor/trigger \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "project": "my-project",
+    "session_key": "lark:chat_id:user_id",
+    "source": "price-watcher",
+    "title": "BTC breakout",
+    "severity": "info",
+    "summary": "BTC 突破上沿",
+    "details": "成交量放大且资金费率保持中性"
+  }'
+```
+
+### 语义
+
+- watcher 保持确定性，只负责判断是否值得升级。
+- `cc-connect monitor trigger` 把事件转成 synthetic monitor message。
+- 项目 agent 再在 IM 会话工作流里自然处理、自然回消息。
+- `session_mode=reuse` 适合需要和当前操作员会话连续的场景。
+- `session_mode=new_per_run` 适合隔离比连续性更重要的场景。
+
+这是最贴近 Claude 风格 monitor 的本地实现路径，同时保持 IM 是唯一的人类入口和出口。
+
+---
+
 ## 多机器人中继
 
 跨平台机器人通信，群聊多机器人协作。
