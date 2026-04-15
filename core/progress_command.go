@@ -109,8 +109,8 @@ func (e *Engine) cmdProgress(p Platform, msg *Message, args []string) {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgProgressEmpty))
 		return
 	}
-	if progressStyleFor(p, e.display) == progressStyleCard {
-		if cap, ok := p.(ProgressCardPayloadSupport); ok && cap.SupportsProgressCardPayload() {
+	if progressStyleFor(p, msg.ReplyCtx, e.display) == progressStyleCard {
+		if progressCardPayloadForTarget(p, msg.ReplyCtx) {
 			payload := BuildProgressCardPayloadV2(items, false, normalizeProgressAgentLabel(e.agent.Name()), e.i18n.CurrentLang(), ProgressCardStateCompleted)
 			if payload != "" {
 				e.reply(p, msg.ReplyCtx, payload)

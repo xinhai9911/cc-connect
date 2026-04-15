@@ -285,18 +285,42 @@ func progressStyleForPlatform(p Platform) string {
 	return ps
 }
 
-func progressStyleFor(p Platform, display DisplayCfg) string {
-	if override := strings.ToLower(strings.TrimSpace(display.ProgressStyle)); override != "" {
-		switch override {
-		case "auto":
-			return progressStyleForPlatform(p)
-		case progressStyleLegacy, progressStyleCompact, progressStyleCard:
-			return override
-		}
+type progressStyleHintProvider interface {
+	progressStyleHint() string
+}
+
+type progressCardPayloadHintProvider interface {
+	supportsProgressCardPayloadHint() bool
+}
+
+func progressStyleForTarget(p Platform, replyCtx any) string {
+	if hint, ok := replyCtx.(progressStyleHintProvider); ok {
+		return normalizeProgressStyle(hint.progressStyleHint())
 	}
 	return progressStyleForPlatform(p)
 }
 
+func progressStyleFor(p Platform, replyCtx any, display DisplayCfg) string {
+	if override := strings.ToLower(strings.TrimSpace(display.ProgressStyle)); override != "" {
+		switch override {
+		case "auto":
+			return progressStyleForTarget(p, replyCtx)
+		case progressStyleLegacy, progressStyleCompact, progressStyleCard:
+			return override
+		}
+	}
+	return progressStyleForTarget(p, replyCtx)
+}
+
+func progressCardPayloadForTarget(p Platform, replyCtx any) bool {
+	if hint, ok := replyCtx.(progressCardPayloadHintProvider); ok {
+		return hint.supportsProgressCardPayloadHint()
+	}
+	if cap, ok := p.(ProgressCardPayloadSupport); ok {
+		return cap.SupportsProgressCardPayload()
+	}
+	return false
+}
 // SuppressStandaloneToolResultEvent is true when a platform opts into progress
 // styling (ProgressStyleProvider) but uses legacy mode. In that case tool_use
 // lines are still shown, but a separate chat message for EventToolResult is
@@ -307,7 +331,7 @@ func SuppressStandaloneToolResultEvent(p Platform, display DisplayCfg) bool {
 	if !ok {
 		return false
 	}
-	return progressStyleFor(p, display) == progressStyleLegacy
+	return progressStyleFor(p, nil, display) == progressStyleLegacy
 }
 
 func newCompactProgressWriter(ctx context.Context, p Platform, replyCtx any, agentName string, lang Language, display DisplayCfg, transform func(string) string) *compactProgressWriter {
@@ -316,7 +340,7 @@ func newCompactProgressWriter(ctx context.Context, p Platform, replyCtx any, age
 		platform:   p,
 		replyCtx:   replyCtx,
 		transform:  transform,
-		style:      progressStyleFor(p, display),
+		style:      progressStyleFor(p, replyCtx, display),
 		state:      ProgressCardStateRunning,
 		agentName:  normalizeProgressAgentLabel(agentName),
 		lang:       lang,
@@ -340,7 +364,7 @@ func newCompactProgressWriter(ctx context.Context, p Platform, replyCtx any, age
 		w.starter = starter
 	}
 	if w.style == progressStyleCard {
-		if cap, ok := p.(ProgressCardPayloadSupport); ok && cap.SupportsProgressCardPayload() {
+		if progressCardPayloadForTarget(p, replyCtx) {
 			w.usePayload = true
 		}
 	}
